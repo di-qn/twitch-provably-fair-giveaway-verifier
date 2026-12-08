@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import hmac
+import http.client
 import json
 import sys
 import urllib.error
@@ -34,8 +35,17 @@ DRAND_RELAYS = [
     "https://api3.drand.sh",
 ]
 
+BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+SUPPORTED_MODES = ("active", "keyword")
 
-def parse_iso(ts: str) -> datetime:
+
+def is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def parse_iso(ts: object) -> datetime:
+    if not isinstance(ts, str) or not ts.strip():
+        raise ValueError(f"missing or invalid timestamp: {ts!r}")
     s = ts.strip()
     if "T" not in s and " " in s:
         s = s.replace(" ", "T", 1)
@@ -45,6 +55,23 @@ def parse_iso(ts: str) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def to_base36(value: int, width: int = 25) -> str:
+    if value == 0:
+        return "0".zfill(width)
+    chars = []
+    while value:
+        value, rem = divmod(value, 36)
+        chars.append(BASE36_ALPHABET[rem])
+    return "".join(reversed(chars)).zfill(width)
+
+
+def compute_pf_id(drand_chain: str, client_seed: str, drand_round: int) -> str:
+    """Derive 25-char base-36 pre-lock commitment ID from first 128 bits of SHA-256."""
+    payload = f"v3|{drand_chain}|{client_seed}|{drand_round}".encode("utf-8")
+    digest_hex = hashlib.sha256(payload).hexdigest()
+    return to_base36(int(digest_hex[:32], 16), 25)
 
 
 def parse_compact_entries(
@@ -113,7 +140,7 @@ def fetch_drand_round(
 ) -> dict:
     url = f"{relay_base.rstrip('/')}/{chain}/public/{round_num}"
     req = urllib.request.Request(
-        url, headers={"User-Agent": "cs2overlay-pf-verifier/1.1"}
+        url, headers={"User-Agent": "cs2overlay-pf-verifier/1.3"}
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -134,7 +161,7 @@ def try_local_bls_verify(
         derived = drand_verify.verify_quicknet(
             round_num, signature_hex, chain_cfg["public_key"]
         )
-        if derived != expected_rand:
+        if derived.lower() != expected_rand.lower():
             return (
                 "FAIL",
                 f"BLS12-381 verified randomness {derived} != proof drandRandomness {expected_rand}",
@@ -170,13 +197,21 @@ def verify_proof(
     )
     print("=" * 76)
 
-    # 1. Proof Format
-    fmt_ok = proof.get("version") == 3 and proof.get("proofFormat") == "v3-prelocked"
-    record(
-        "Proof Format",
-        "PASS" if fmt_ok else "FAIL",
-        f"version={proof.get('version')}, proofFormat={proof.get('proofFormat')!r}",
+    # 1. Proof Format (v3-prelocked covers Active Chatters & Keyword draws)
+    proof_fmt = proof.get("proofFormat")
+    proof_mode = proof.get("mode")
+    fmt_ok = (
+        is_strict_int(proof.get("version"))
+        and proof.get("version") == 3
+        and proof_fmt == "v3-prelocked"
+        and proof_mode in SUPPORTED_MODES
     )
+    fmt_detail = (
+        f"version={proof.get('version')}, proofFormat={proof_fmt!r}, mode={proof_mode!r}"
+    )
+    if proof_fmt == "v3-prelocked-salted":
+        fmt_detail += " (Random Number salted proofs use a separate schema not covered by this verifier)"
+    record("Proof Format", "PASS" if fmt_ok else "FAIL", fmt_detail)
 
     # 2. Entrant Pool & Ticket Totals
     compact = proof.get("compactEntries", "")
@@ -187,23 +222,30 @@ def verify_proof(
         usernames = [e[0] for e in entries]
         is_sorted = usernames == sorted(usernames)
         counts_ok = (
-            len(entries) == proof.get("entrants")
+            is_strict_int(proof.get("entrants"))
+            and is_strict_int(proof.get("totalTickets"))
+            and is_strict_int(proof.get("min"))
+            and is_strict_int(proof.get("max"))
+            and len(entries) == proof.get("entrants")
             and computed_tickets == proof.get("totalTickets")
             and proof.get("min") == 1
             and proof.get("max") == computed_tickets
+            and is_sorted
         )
         record(
             "Entrant Pool & Ticket Totals",
             "PASS" if counts_ok else "FAIL",
             f"entrants={len(entries)} (claimed {proof.get('entrants')}), "
             f"tickets={computed_tickets} (claimed {proof.get('totalTickets')}), "
-            f"unique=True, sorted={is_sorted}",
+            f"unique=True, ascii_sorted={is_sorted}",
         )
     except Exception as exc:
         record("Entrant Pool & Ticket Totals", "FAIL", str(exc))
 
     # 3. Pool SHA-256 Commitment
-    computed_pool_hash = hashlib.sha256(compact.encode("utf-8")).hexdigest()
+    computed_pool_hash = hashlib.sha256(
+        compact.encode("utf-8") if isinstance(compact, str) else b""
+    ).hexdigest()
     claimed_pool_hash = proof.get("poolSha256")
     record(
         "Pool SHA-256 Commitment",
@@ -211,78 +253,107 @@ def verify_proof(
         f"SHA256(compactEntries)={computed_pool_hash}",
     )
 
-    # 4. Client Seed & HMAC Key Binding
-    expected_client_seed = (
-        f"{proof.get('channel')}|{proof.get('mode')}|"
-        f"{proof.get('totalTickets')}|{proof.get('entrants')}|{claimed_pool_hash}"
+    # 4. Client Seed & HMAC Key Binding (derived from actual parsed pool)
+    derived_client_seed = (
+        f"{proof.get('channel')}|{proof_mode}|"
+        f"{computed_tickets}|{len(entries)}|{computed_pool_hash}"
     )
-    seed_ok = proof.get("clientSeed") == expected_client_seed
+    seed_ok = proof.get("clientSeed") == derived_client_seed
     record(
         "Client Seed Binding",
         "PASS" if seed_ok else "FAIL",
         "matches channel|mode|totalTickets|entrants|poolSha256"
         if seed_ok
-        else f"MISMATCH (expected {expected_client_seed!r})",
+        else f"MISMATCH (derived {derived_client_seed!r})",
     )
 
     hmac_key = proof.get("hmacKey", "")
-    key_ok = hmac_key == claimed_pool_hash
+    key_ok = hmac_key == computed_pool_hash
     record(
         "HMAC Key Binding",
         "PASS" if key_ok else "FAIL",
-        "hmacKey == poolSha256" if key_ok else "hmacKey != poolSha256",
+        "hmacKey == SHA256(compactEntries)"
+        if key_ok
+        else "hmacKey != SHA256(compactEntries)",
     )
 
-    # 5. drand Signature -> Randomness
-    drand_sig = proof.get("drandSignature", "")
-    drand_rand = proof.get("drandRandomness", "")
+    # 5. Pre-Lock Commitment ID (pfId) Binding
+    chain = proof.get("drandChain", "")
+    drand_round = proof.get("drandRound")
+    valid_round = is_strict_int(drand_round) and drand_round >= 1
+    claimed_pf_id = proof.get("pfId", "")
+    if valid_round and isinstance(chain, str):
+        computed_pf_id = compute_pf_id(chain, derived_client_seed, drand_round)
+        pf_id_ok = computed_pf_id == claimed_pf_id
+        record(
+            "Pre-Lock Commitment ID (pfId)",
+            "PASS" if pf_id_ok else "FAIL",
+            f"Base36(SHA256(v3|chain|clientSeed|round)[:32])={computed_pf_id} "
+            f"({'matches' if pf_id_ok else 'MISMATCHES'} {claimed_pf_id})",
+        )
+    else:
+        record(
+            "Pre-Lock Commitment ID (pfId)",
+            "FAIL",
+            f"invalid drandRound {drand_round!r} or drandChain {chain!r}",
+        )
+
+    # 6. drand Signature -> Randomness
+    drand_sig = str(proof.get("drandSignature") or "")
+    drand_rand = str(proof.get("drandRandomness") or "")
     try:
+        if not drand_sig or not drand_rand:
+            raise ValueError("missing drandSignature or drandRandomness")
         computed_rand = hashlib.sha256(bytes.fromhex(drand_sig)).hexdigest()
-        sig_ok = computed_rand == drand_rand
+        sig_ok = computed_rand == drand_rand.lower()
         record(
             "drand Signature -> Randomness",
             "PASS" if sig_ok else "FAIL",
             f"SHA256(signature) {'matches' if sig_ok else 'MISMATCHES'} drandRandomness",
         )
     except ValueError as exc:
-        record("drand Signature -> Randomness", "FAIL", f"invalid hex signature: {exc}")
+        record("drand Signature -> Randomness", "FAIL", f"invalid signature: {exc}")
 
-    # 6. Pre-Lock Timing & drand Round Schedule
-    chain = proof.get("drandChain", "")
-    drand_round = proof.get("drandRound")
+    # 7. Pre-Lock Timing & drand Round Schedule
     committed_iso = proof.get("committedAtIso")
     drand_iso = proof.get("drandTimestampIso") or proof.get("drandTimestamp")
     completion_iso = proof.get("completionTime")
 
-    if chain in DRAND_CHAINS and isinstance(drand_round, int):
+    if chain in DRAND_CHAINS and valid_round:
         cfg = DRAND_CHAINS[chain]
         expected_ts = cfg["genesis"] + (drand_round - 1) * cfg["period"]
         expected_drand_dt = datetime.fromtimestamp(expected_ts, tz=timezone.utc)
-        claimed_drand_dt = parse_iso(drand_iso)
-        committed_dt = parse_iso(committed_iso)
-        completion_dt = parse_iso(completion_iso)
+        try:
+            claimed_drand_dt = parse_iso(drand_iso)
+            committed_dt = parse_iso(committed_iso)
+            completion_dt = parse_iso(completion_iso)
 
-        round_time_ok = expected_drand_dt == claimed_drand_dt
-        prelocked_ok = committed_dt < expected_drand_dt <= completion_dt
-        delay_sec = (expected_drand_dt - committed_dt).total_seconds()
-        record(
-            "Pre-Lock & drand Round Schedule",
-            "PASS" if (round_time_ok and prelocked_ok) else "FAIL",
-            f"locked {committed_iso} -> round {drand_round} ({cfg['name']}) at "
-            f"{expected_drand_dt.isoformat().replace('+00:00', 'Z')} (+{delay_sec:.3f}s) "
-            f"-> completed {completion_iso}",
-        )
+            round_time_ok = expected_drand_dt == claimed_drand_dt
+            prelocked_ok = committed_dt < expected_drand_dt <= completion_dt
+            delay_sec = (expected_drand_dt - committed_dt).total_seconds()
+            record(
+                "Pre-Lock & drand Round Schedule",
+                "PASS" if (round_time_ok and prelocked_ok) else "FAIL",
+                f"locked {committed_iso} -> round {drand_round} ({cfg['name']}) at "
+                f"{expected_drand_dt.isoformat().replace('+00:00', 'Z')} (+{delay_sec:.3f}s) "
+                f"-> completed {completion_iso}",
+            )
+        except Exception as exc:
+            record("Pre-Lock & drand Round Schedule", "FAIL", str(exc))
 
         if chat_lock_time:
-            chat_dt = parse_iso(chat_lock_time)
-            chat_before_beacon = chat_dt < expected_drand_dt
-            chat_delta = (expected_drand_dt - chat_dt).total_seconds()
-            record(
-                "Twitch Chat Lock Timestamp",
-                "PASS" if chat_before_beacon else "FAIL",
-                f"chat lock {chat_dt.isoformat().replace('+00:00', 'Z')} was "
-                f"{chat_delta:+.3f}s before drand round {drand_round}",
-            )
+            try:
+                chat_dt = parse_iso(chat_lock_time)
+                chat_before_beacon = chat_dt < expected_drand_dt
+                chat_delta = (expected_drand_dt - chat_dt).total_seconds()
+                record(
+                    "Twitch Chat Lock Timestamp",
+                    "PASS" if chat_before_beacon else "FAIL",
+                    f"chat lock {chat_dt.isoformat().replace('+00:00', 'Z')} was "
+                    f"{chat_delta:+.3f}s before drand round {drand_round}",
+                )
+            except Exception as exc:
+                record("Twitch Chat Lock Timestamp", "FAIL", str(exc))
 
         bls_status, bls_detail = try_local_bls_verify(
             cfg, drand_round, drand_sig, drand_rand
@@ -294,10 +365,21 @@ def verify_proof(
             "FAIL",
             f"unrecognized drandChain {chain!r} or invalid drandRound {drand_round!r}",
         )
+        record(
+            "Offline BLS12-381 Signature",
+            "SKIP",
+            "skipped due to unrecognized drandChain or invalid drandRound",
+        )
 
-    # 7. Live Multi-Relay drand Verification
+    # 8. Live Multi-Relay drand Verification
     if offline:
         record("Live Multi-Relay drand Check", "SKIP", "skipped (--offline)")
+    elif not valid_round or chain not in DRAND_CHAINS:
+        record(
+            "Live Multi-Relay drand Check",
+            "FAIL",
+            "cannot query relays with unrecognized drandChain or invalid drandRound",
+        )
     else:
         relay_list = relays or DRAND_RELAYS
         matched_relays = []
@@ -307,19 +389,27 @@ def verify_proof(
         for relay in relay_list:
             try:
                 live = fetch_drand_round(relay, chain, drand_round)
+                live_sig = str(live.get("signature") or "").lower()
+                live_rand = live.get("randomness")
                 live_ok = (
                     live.get("round") == drand_round
-                    and live.get("signature") == drand_sig
+                    and live_sig == drand_sig.lower()
                     and (
-                        "randomness" not in live
-                        or live.get("randomness") == drand_rand
+                        live_rand is None
+                        or str(live_rand).lower() == drand_rand.lower()
                     )
                 )
                 if live_ok:
                     matched_relays.append(relay)
                 else:
                     mismatched_relays.append(relay)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                OSError,
+                TimeoutError,
+                ValueError,
+            ) as exc:
                 failed_relays.append(f"{relay} ({exc})")
 
         if mismatched_relays:
@@ -342,19 +432,28 @@ def verify_proof(
                 f"all relays unreachable: {'; '.join(failed_relays)}",
             )
 
-    # 8. Unbiased HMAC-SHA256 Roll
+    # 9. Unbiased HMAC-SHA256 Roll
     computed_ticket: Optional[int] = None
     try:
+        min_val = proof.get("min")
+        max_val = proof.get("max")
+        if not (is_strict_int(min_val) and is_strict_int(max_val)):
+            raise ValueError(f"invalid min/max range: {min_val!r}..{max_val!r}")
+        if not isinstance(hmac_key, str) or not isinstance(proof.get("clientSeed"), str):
+            raise ValueError("hmacKey and clientSeed must be strings")
+
         attempt, computed_hmac, computed_ticket, val32, limit = roll_unbiased_ticket(
             hmac_key=hmac_key,
-            client_seed=proof.get("clientSeed", ""),
+            client_seed=proof["clientSeed"],
             drand_randomness=drand_rand,
-            min_val=int(proof.get("min", 1)),
-            max_val=int(proof.get("max", 0)),
+            min_val=min_val,
+            max_val=max_val,
         )
         roll_ok = (
-            attempt == proof.get("attempt")
-            and computed_hmac == proof.get("hmac")
+            is_strict_int(proof.get("attempt"))
+            and attempt == proof.get("attempt")
+            and computed_hmac == str(proof.get("hmac") or "").lower()
+            and is_strict_int(proof.get("winningTicket"))
             and computed_ticket == proof.get("winningTicket")
         )
         record(
@@ -367,7 +466,7 @@ def verify_proof(
     except Exception as exc:
         record("HMAC-SHA256 Unbiased Roll", "FAIL", str(exc))
 
-    # 9. Winner Ticket Mapping
+    # 10. Winner Ticket Mapping (case-insensitive for mixed-case Twitch display names)
     winner_from_pool = None
     winner_range = None
     if entries and computed_ticket is not None:
@@ -377,10 +476,12 @@ def verify_proof(
                 winner_range = (start, end, weight)
                 break
 
+    winner_login = str(proof.get("winnerLogin") or "").lower()
+    winner_display = proof.get("winner")
     winner_ok = (
         winner_from_pool is not None
-        and winner_from_pool == proof.get("winnerLogin")
-        and winner_from_pool == proof.get("winner")
+        and winner_login == winner_from_pool
+        and (winner_display is None or str(winner_display).lower() == winner_from_pool)
     )
     if winner_from_pool and winner_range:
         detail = (
@@ -407,9 +508,9 @@ def verify_proof(
     failures = [name for name, status, _ in checks if status == "FAIL"]
     print("-" * 76)
     if not failures:
-        print("RESULT: VALID — Every cryptographic, timing, and ticket check passed.")
+        print("RESULT: VALID - Every cryptographic, timing, and ticket check passed.")
         return True
-    print(f"RESULT: FAILED — {len(failures)} check(s) failed: {', '.join(failures)}")
+    print(f"RESULT: FAILED - {len(failures)} check(s) failed: {', '.join(failures)}")
     return False
 
 
@@ -429,7 +530,7 @@ def main():
     )
     parser.add_argument(
         "--chat-lock-time",
-        help="Optional UTC timestamp of the Twitch chat 'Giveaway locked, rolling...' message (e.g. '2026-12-01T21:35:40Z')",
+        help="Optional UTC timestamp of the Twitch chat 'Giveaway locked, rolling...' message (e.g. '2026-12-04T19:43:25Z')",
     )
     parser.add_argument(
         "--show-tickets",
