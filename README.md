@@ -184,7 +184,7 @@ EOF
 Query an independent League of Entropy relay using `drandChain` and `drandRound` from your proof JSON:
 
 ```bash
-curl -s "[https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/34536682](https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/34536682)"
+curl -sS "https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/34536682"
 ```
 
 You can cross-check the same round against `https://drand.cloudflare.com/...` or `https://api2.drand.sh/...`.
