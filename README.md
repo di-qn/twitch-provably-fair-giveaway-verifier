@@ -4,11 +4,11 @@
 
 **Independent, zero-dependency cryptographic auditor for [cs2overlay.com](https://cs2overlay.com/giveaways) Twitch giveaways (`v3-prelocked`)**
 
-[![Python 3.8+](https://img.shields.io/static/v1?label=python&message=3.8%2B&color=3776AB&style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/static/v1?label=dependencies&message=zero&color=2ea44f&style=for-the-badge)](verify.py)
-[![Protocol v3-prelocked](https://img.shields.io/static/v1?label=protocol&message=v3-prelocked&color=5865F2&style=for-the-badge)](#protocol-specification)
-[![drand Quicknet](https://img.shields.io/static/v1?label=randomness&message=drand%20Quicknet&color=F38020&style=for-the-badge&logo=cloudflare&logoColor=white)](https://docs.drand.love/developer/)
-[![License: MIT](https://img.shields.io/static/v1?label=license&message=MIT&color=blue&style=for-the-badge)](LICENSE)
+[![Python 3.8+](https://flat.badgen.net/badge/python/3.8%2B/3776AB)](https://www.python.org/)
+[![Zero Dependencies](https://flat.badgen.net/badge/dependencies/zero/2ea44f)](verify.py)
+[![Protocol v3-prelocked](https://flat.badgen.net/badge/protocol/v3-prelocked/5865F2)](#protocol-specification)
+[![drand Quicknet](https://flat.badgen.net/badge/randomness/drand%20Quicknet/F38020)](https://docs.drand.love/developer/)
+[![License: MIT](https://flat.badgen.net/badge/license/MIT/blue)](LICENSE)
 
 [Plain-English Guide](#explained-simply-no-tech-skills-needed) •
 [Quick Start](#quick-start) •
@@ -69,7 +69,7 @@ Requires **Python 3.8+**. No external packages needed.
 
 ### 1. Clone the repository
 ```bash
-git clone [https://github.com/di-qn/twitch-provably-fair-giveaway-verifier.git](https://github.com/di-qn/twitch-provably-fair-giveaway-verifier.git)
+git clone https://github.com/di-qn/twitch-provably-fair-giveaway-verifier.git
 cd twitch-provably-fair-giveaway-verifier
 ```
 
